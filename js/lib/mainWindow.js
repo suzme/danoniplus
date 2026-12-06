@@ -15,6 +15,28 @@
 /*-----------------------------------------------------------*/
 
 /**
+ * 現在の譜面フレーム位置(小数)を返す関数
+ * - mainInit内で音源クロック／performance.now()基準の実装に差し替える
+ * @param {number} [_eventTime] 入力イベントの発生時刻 (performance.now基準)
+ * @returns {number}
+ */
+let g_getFramePosition = _eventTime => g_scoreObj.frameNum;
+
+/**
+ * 60fps基準の判定値を、現在のfpsのフレーム数へ変換
+ * @param {number} _frame 60fps基準のフレーム数
+ * @returns {number}
+ */
+const judgFrame = _frame => (_frame + C_JUDG_RANGE_OFFSET) * g_fps / C_JUDG_BASE_FPS;
+
+/**
+ * 現在のfpsのフレーム数を60fps基準へ変換
+ * @param {number} _frame 現在のfpsのフレーム数
+ * @returns {number}
+ */
+const toBaseFrame = _frame => _frame * C_JUDG_BASE_FPS / g_fps;
+
+/**
  * メイン画面初期化
  */
 const mainInit = () => {
@@ -64,9 +86,6 @@ const mainInit = () => {
 	} else {
 		stopRingKeepAlive();
 	}
-
-	// ステップゾーン周辺のタッチ判定
-	g_laneTouchCleanup = bindLaneTouch(divRoot);
 
 	// 判定系スプライトを作成（メインスプライトより上位）
 	const judgeSprite = createEmptySprite(divRoot, `judgeSprite`, mainCommonPos);
@@ -199,6 +218,49 @@ const mainInit = () => {
 
 	// 開始位置、楽曲再生位置の設定
 	const firstFrame = g_scoreObj.frameNum;
+
+	/**
+	 * 譜面フレーム位置に対応する実時刻を取得
+	 * - 音源クロック基準の現在位置との差分から逆算する
+	 * @param {number} _frame 譜面フレーム位置(小数)
+	 * @returns {number} performance.now基準の時刻(ms)
+	 */
+	const getFrameTime = _frame => {
+		const now = performance.now();
+		return now + (_frame - g_getFramePosition(now)) * 1000 / g_fps;
+	};
+
+	/**
+	 * レーンで現在ヒット中のフリーズアローを取得
+	 * @param {number} _lane
+	 * @returns {object|undefined}
+	 */
+	const getHoldingFrz = _lane => {
+		const frz = g_attrObj[`frz${_lane}_${g_workObj.judgFrzCnt?.[_lane]}`];
+		return frz !== undefined && frz.releaseTimeAtHit !== null &&
+			!frz.isMoving && !frz.judgEndFlg ? frz : undefined;
+	};
+
+	/**
+	 * フリーズアロー終点の時刻を取得
+	 * - 終点は譜面データの終点フレームを音源クロック基準の時刻へ変換して求める
+	 * - 停止・逆走中でも譜面通りの終点となり、帯残量には依存しない
+	 * @param {object} _frz
+	 * @returns {number} performance.now基準の時刻 (終点不明時はInfinity)
+	 */
+	const getFrzEndTime = _frz => Number.isFinite(_frz.endFrame) ?
+		getFrameTime(_frz.endFrame) : Infinity;
+
+	/**
+	 * フリーズアロー終点に対応する時刻を取得
+	 * - 終点後の離上時間を累計へ含めないための上限
+	 * @param {object} _frz
+	 * @param {number} [_time=performance.now()]
+	 * @returns {number}
+	 */
+	const getFrzReleaseLimitTime = (_frz, _time = performance.now()) =>
+		Math.min(_time, getFrzEndTime(_frz));
+
 	let musicStartFrame = firstFrame + g_headerObj.blankFrame;
 	g_audio.volume = (firstFrame === 0 ? g_stateObj.volume / 100 : 0);
 
@@ -208,6 +270,7 @@ const mainInit = () => {
 	let musicStartTime;
 	let musicStartCtxTime;
 	let musicStartFlg = false;
+	let inputStartTime = performance.now();
 	let isPaused = false; // 一時停止中かどうか(経路によらず共通のフラグ)
 	let manualPauseFlg = false; // 手動ポーズによる一時停止かどうか(true時はvisibilitychangeでの自動再開をスキップ)
 	let pausedElapsedTime = null; // [AudioPlayer/開始後のみ] 一時停止時点の再生位置(秒)
@@ -216,6 +279,27 @@ const mainInit = () => {
 	const mySessionId = ++g_timelineSessionId; // このmainInit()実行を識別するID
 
 	g_inputKeyBuffer = {};
+	g_laneReleaseTimes = Array.from({ length: keyNum }, () => ({ elapsed: 0, start: null }));
+
+	const updateLaneRelease = (_lane, _eventTime) => {
+		if (isPaused || g_stateObj.autoAll !== C_FLG_OFF) {
+			return;
+		}
+		const time = Math.max(inputStartTime, _eventTime);
+		const release = g_laneReleaseTimes[_lane];
+		const held = g_touchLanes.has(_lane) || g_workObj.keyCtrlN[_lane].some(keyIsDown);
+		if (held) {
+			// 押し直しで離上区間を確定する際も、フリーズアロー終点を過ぎた分は加算しない
+			const holdingFrz = getHoldingFrz(_lane);
+			release.elapsed = getLaneReleasedTime(_lane,
+				holdingFrz !== undefined ? getFrzReleaseLimitTime(holdingFrz, time) : time);
+			release.start = null;
+		} else {
+			release.start ??= time;
+		}
+	};
+	// ステップゾーン周辺のタッチ判定
+	g_laneTouchCleanup = bindLaneTouch(divRoot, updateLaneRelease);
 
 	// 終了時間の設定
 	let duration = g_audio.duration * g_fps;
@@ -610,16 +694,19 @@ const mainInit = () => {
 	 */
 	const mainKeyDownActFunc = {
 
-		OFF: (_code) => {
+		OFF: (_code, _eventTime, _wasDown) => {
 			const matchKeys = g_workObj.keyCtrlN;
 
 			for (let j = 0; j < keyNum; j++) {
-				matchKeys[j].filter((key, k) => _code === key && !g_workObj.keyHitFlg[j][k] && !g_judgObj.lockFlgs[j])
-					.forEach(() => {
-						g_judgObj.lockFlgs[j] = true;
-						judgeArrow(j);
-						g_judgObj.lockFlgs[j] = false;
-					});
+				if (!matchKeys[j].includes(_code)) {
+					continue;
+				}
+				updateLaneRelease(j, _eventTime);
+				if (!_wasDown && !g_touchLanes.has(j) && !g_judgObj.lockFlgs[j]) {
+					g_judgObj.lockFlgs[j] = true;
+					judgeArrow(j, _eventTime);
+					g_judgObj.lockFlgs[j] = false;
+				}
 			}
 		},
 
@@ -639,6 +726,7 @@ const mainInit = () => {
 			return blockCode(setCode);
 		}
 		// ポーズ中でも押下状態バッファ自体は常に最新化しておく
+		const wasDown = keyIsDown(setCode);
 		g_inputKeyBuffer[setCode] = true;
 		if (isPaused) {
 			if (setCode === g_kCdN[g_keycons.speedChangeKeys.Up]) {
@@ -648,7 +736,7 @@ const mainInit = () => {
 			}
 			return blockCode(setCode);
 		}
-		mainKeyDownActFunc[g_stateObj.autoAll](setCode);
+		mainKeyDownActFunc[g_stateObj.autoAll](setCode, evt.timeStamp, wasDown);
 
 		// 曲中リトライ、タイトルバック
 		if (setCode === g_kCdN[g_headerObj.keyRetry]) {
@@ -717,7 +805,13 @@ const mainInit = () => {
 	};
 
 	document.onkeyup = evt => {
-		g_inputKeyBuffer[transCode(evt)] = false;
+		const setCode = transCode(evt);
+		g_inputKeyBuffer[setCode] = false;
+		for (let j = 0; j < keyNum; j++) {
+			if (g_workObj.keyCtrlN[j].includes(setCode)) {
+				updateLaneRelease(j, evt.timeStamp);
+			}
+		}
 		mainKeyUpActFunc[g_stateObj.autoAll]();
 	};
 
@@ -845,8 +939,8 @@ const mainInit = () => {
 
 		// 矢印(枠外判定、AutoPlay: OFF)
 		arrowOFF: (_j, _arrowName, _cnt) => {
-			if (_cnt < (-1) * g_judgObj.arrowJ[g_judgPosObj.shobon]) {
-				judgeUwan(_cnt, _j);
+			if (_cnt < (-1) * judgFrame(g_judgObj.arrowJ[g_judgPosObj.shobon])) {
+				judgeUwan(toBaseFrame(_cnt), _j);
 				judgeObjDelete.arrow(_j, _arrowName);
 			}
 		},
@@ -856,7 +950,7 @@ const mainInit = () => {
 			if (_cnt === 0) {
 				const stepDivHit = document.getElementById(`stepHit${_j}`);
 
-				judgeIi(_cnt, _j);
+				judgeIi(toBaseFrame(_cnt), _j);
 				stepDivHit.style.opacity = 1;
 				stepDivHit.setAttribute(`cnt`, C_FRM_HITMOTION);
 				judgeObjDelete.arrow(_j, _arrowName);
@@ -884,7 +978,7 @@ const mainInit = () => {
 
 		// フリーズアロー(成功時)
 		frzOK: (_j, _k, _frzName, _cnt) => {
-			judgeKita(_cnt, _j);
+			judgeKita(toBaseFrame(_cnt), _j);
 			$id(`frzHit${_j}`).opacity = 0;
 			g_attrObj[_frzName].judgEndFlg = true;
 			judgeObjDelete.frz(_j, _frzName);
@@ -900,13 +994,13 @@ const mainInit = () => {
 
 		// フリーズアロー(枠外判定)
 		frzNG: (_j, _k, _frzName, _cnt) => {
-			if (_cnt < (-1) * g_judgObj.frzJ[g_judgPosObj.iknai]) {
-				judgeIknai(_cnt, _j);
+			if (_cnt < (-1) * judgFrame(g_judgObj.frzJ[g_judgPosObj.iknai])) {
+				judgeIknai(toBaseFrame(_cnt), _j);
 				g_attrObj[_frzName].judgEndFlg = true;
 
 				changeFailedFrz(_j, _k);
 				if (g_headerObj.frzStartjdgUse) {
-					judgeUwan(_cnt, _j);
+					judgeUwan(toBaseFrame(_cnt), _j);
 				}
 			}
 		},
@@ -914,20 +1008,24 @@ const mainInit = () => {
 		// ダミーフリーズアロー(枠外判定)
 		dummyFrzNG: (_j, _k, _frzName, _cnt) => { },
 
-		// フリーズアロー(キーを離したときの処理)
-		frzKeyUp: (_j, _k, _frzName, _cnt) => {
-			if (g_attrObj[_frzName].keyUpFrame > g_headerObj.frzAttempt) {
-				judgeIknai(_cnt, _j);
-				g_attrObj[_frzName].judgEndFlg = true;
-				changeFailedFrz(_j, _k);
+		// フリーズアロー(離上時間の累計による判定)
+		frzKeyUp: (_j, _k, _frzName, _cnt, _limitTime = performance.now()) => {
+			const frz = g_attrObj[_frzName];
+			if (frz.releaseTimeAtHit === null) {
+				return false;
 			}
+			const releasedMs = getLaneReleasedTime(_j, _limitTime) - frz.releaseTimeAtHit;
+			if (releasedMs > 0) {
+				frz.keyUpFrame = 1;
+			}
+			if (releasedMs > g_headerObj.frzAttempt * 1000 / C_JUDG_BASE_FPS) {
+				judgeIknai(toBaseFrame(_cnt), _j);
+				frz.judgEndFlg = true;
+				changeFailedFrz(_j, _k);
+				return true;
+			}
+			return false;
 		},
-
-		// ダミーフリーズアロー(キーを離したときの処理)
-		// ※処理上通ることはないが、統一のために定義
-		get dummyFrzKeyUp() {
-			return this.dummyFrzNG;
-		}
 
 	};
 
@@ -951,15 +1049,15 @@ const mainInit = () => {
 			// 本来はシャキン(Great)の範囲内としたいところだが、実装が複雑になるため上記条件とする
 			judgeNextFunc.frzOFF(_j, g_workObj.judgFrzCnt[_j] + 1, _cnt);
 
-			if (g_workObj.judgArrowCnt[_j] === _k - 1 && _cnt <= g_judgObj.arrowJ[g_judgPosObj.shakin]) {
+			if (g_workObj.judgArrowCnt[_j] === _k - 1 && _cnt <= judgFrame(g_judgObj.arrowJ[g_judgPosObj.shakin])) {
 				const prevArrowName = `arrow${_j}_${g_workObj.judgArrowCnt[_j]}`;
 				const prevArrow = g_attrObj[prevArrowName];
 
-				if (prevArrow.cnt < (-1) * g_judgObj.arrowJ[g_judgPosObj.ii]) {
+				if (prevArrow.cnt < (-1) * judgFrame(g_judgObj.arrowJ[g_judgPosObj.ii])) {
 
 					// 自身より前の矢印が未判定の場合、強制的に枠外判定を行い矢印を削除
-					if (prevArrow.cnt >= (-1) * g_judgObj.arrowJ[g_judgPosObj.uwan]) {
-						judgeUwan(prevArrow.cnt, _j);
+					if (prevArrow.cnt >= (-1) * judgFrame(g_judgObj.arrowJ[g_judgPosObj.uwan])) {
+						judgeUwan(toBaseFrame(prevArrow.cnt), _j);
 						judgeObjDelete.arrow(_j, prevArrowName);
 					}
 				}
@@ -977,18 +1075,18 @@ const mainInit = () => {
 		frzOFF: (_j, _k, _cnt) => {
 
 			// 判定対象が自身より前のフリーズアローで、自身の判定範囲がキター(O.K.)の範囲内のとき
-			if (g_workObj.judgFrzCnt[_j] === _k - 1 && _cnt <= g_judgObj.frzJ[g_judgPosObj.sfsf]) {
+			if (g_workObj.judgFrzCnt[_j] === _k - 1 && _cnt <= judgFrame(g_judgObj.frzJ[g_judgPosObj.sfsf])) {
 				const prevFrzName = `frz${_j}_${g_workObj.judgFrzCnt[_j]}`;
 				const prevFrz = g_attrObj[prevFrzName];
 
 				// 自身より前のフリーズアローが移動中かつキター(O.K.)の領域外のとき
-				if (prevFrz && prevFrz.isMoving && prevFrz.cnt < (-1) * g_judgObj.frzJ[g_judgPosObj.kita]) {
+				if (prevFrz && prevFrz.isMoving && prevFrz.cnt < (-1) * judgFrame(g_judgObj.frzJ[g_judgPosObj.kita])) {
 
 					// 自身より前のフリーズアローが未判定の場合、強制的に枠外判定を行う
-					if (prevFrz.cnt >= (-1) * g_judgObj.frzJ[g_judgPosObj.iknai] && !prevFrz.judgEndFlg) {
-						judgeIknai(prevFrz.cnt, _j);
+					if (prevFrz.cnt >= (-1) * judgFrame(g_judgObj.frzJ[g_judgPosObj.iknai]) && !prevFrz.judgEndFlg) {
+						judgeIknai(toBaseFrame(prevFrz.cnt), _j);
 						if (g_headerObj.frzStartjdgUse) {
-							judgeUwan(prevFrz.cnt, _j);
+							judgeUwan(toBaseFrame(prevFrz.cnt), _j);
 						}
 					}
 					// 自身より前のフリーズアローを削除して判定対象を自身に変更 (g_workObj.judgFrzCnt[_j]をカウントアップ)
@@ -1002,7 +1100,7 @@ const mainInit = () => {
 			if (_cnt === 0) {
 				changeHitFrz(_j, _k, `frz`);
 				if (g_headerObj.frzStartjdgUse) {
-					judgeIi(_cnt, _j);
+					judgeIi(toBaseFrame(_cnt), _j);
 				}
 			}
 		},
@@ -1015,18 +1113,6 @@ const mainInit = () => {
 		get dummyFrzON() {
 			return this.dummyFrzOFF;
 		},
-	};
-
-	/**
-	 * フリーズアローヒット中に手を離したかどうかをチェック
-	 * 
-	 * @param _j 矢印の位置
-	 */
-	const checkKeyUpFunc = {
-		frzOFF: (_j) => g_workObj.keyHitFlg[_j].find(flg => flg),
-		frzON: (_j) => true,
-		dummyFrzOFF: (_j) => true,
-		dummyFrzON: (_j) => true,
 	};
 
 	/**
@@ -1047,10 +1133,9 @@ const mainInit = () => {
 		objFuncs[name] = {
 			colorChangeKey: `mk${toCapitalize(name)}ColorChangeAll`,
 			judgeNext: judgeNextFunc[`${name}${g_stateObj.autoAll}`],
-			checkKeyUp: checkKeyUpFunc[`${name}${g_stateObj.autoAll}`],
 			judgeOK: judgeMotionFunc[`${name}OK`],
 			judgeNG: judgeMotionFunc[`${name}NG`],
-			judgeKeyUp: judgeMotionFunc[`${name}KeyUp`],
+			judgeKeyUp: name === `frz` && g_stateObj.autoAll === C_FLG_OFF ? judgeMotionFunc.frzKeyUp : undefined,
 			judgeDelete: judgeObjDelete[name],
 		};
 	});
@@ -1086,6 +1171,8 @@ const mainInit = () => {
 		return {
 			// 生存フレーム数
 			cnt: _attrs.arrivalFrame + 1,
+			// 判定基準となる到達フレーム (譜面フレーム)
+			targetFrame: g_scoreObj.frameNum + _attrs.arrivalFrame,
 			// 生存フレーム数 (ストップ分除去、個別加速/Motionオプション用)
 			boostCnt: _attrs.motionFrame,
 			// 個別加速量
@@ -1288,10 +1375,14 @@ const mainInit = () => {
 			judgEndFlg: false,
 			// 移動中フラグ (false: 押しっぱなしの状態, true: 移動中)
 			isMoving: true,
-			// フリーズアローの長さ
+			// フリーズアローの長さ (表示専用。判定にはendFrameを使用)
 			frzBarLength: _firstBarLength,
-			// キーを離していたフレーム数 (基準値超えでNG判定)
+			// フリーズアロー終点の譜面フレーム (成功判定・離上集計の上限)
+			endFrame: attr.targetFrame + Math.max(0, _attrs.holdFrames ?? 0),
+			// キーを離したことがあるか (0: なし。ヒット表示の抑止に使用)
 			keyUpFrame: 0,
+			// ヒット時点までのレーンの累計離上時間 (ms)
+			releaseTimeAtHit: null,
 			// フリーズアロー(帯)の相対位置
 			barY: C_ARW_WIDTH / 2 - _firstBarLength * attr.dividePos,
 			// フリーズアロー(対矢印)の相対位置
@@ -1453,26 +1544,42 @@ const mainInit = () => {
 		// 全体色変化 (ヒット時)
 		changeColorOnFrame(_j, _k, _name, `Hit`);
 
-		if (_frz.frzBarLength <= 0) {
+		// 押し直し済みでも、終点の成功判定より先に累計離上時間を確認する
+		// - 処理落ちで終点を過ぎてからコールバックされた場合に、終点後の離上時間を
+		//   加算しないよう、集計時刻をフリーズアロー終点までに制限する
+		const releaseLimitTime = getFrzReleaseLimitTime(_frz);
+		if (funcs.judgeKeyUp?.(_j, _k, _frzName, _frz.cnt, releaseLimitTime)) {
+			return;
+		}
+
+		// 譜面データの終点フレーム(音源クロック基準)に達したら成功
+		// - 停止・逆走を挟んでも帯残量ではなく譜面通りの終点で判定する
+		if (Number.isFinite(_frz.endFrame) &&
+			g_getFramePosition() + 1e-9 >= _frz.endFrame) {
 			funcs.judgeOK(_j, _k, _frzName, _frz.cnt);
 			return;
 		}
 
 		// 帯の短縮 (ストップ中は変化しないため描画更新を省略)
-		if (_movY !== 0) {
-			_frz.frzBarLength -= _movY * _frz.dir;
-			_frz.barY -= _movY * _frz.dividePos;
-			_frz.btmY -= _movY;
+		// - 帯残量は表示専用。0になった後は終点まで0のまま保持する
+		if (_movY !== 0 && _frz.frzBarLength !== 0) {
+			if (_frz.frzBarLength > 0) {
+				// 残量より大きく動く場合は、残った分だけ動かす (終端矢印の通り越し防止)
+				const shrink = Math.min(_movY * _frz.dir, _frz.frzBarLength);
+				_frz.frzBarLength -= shrink;
+				// 位置はスクロール方向を含めて更新する (Reverseでは中心側へ移動)
+				_frz.barY -= shrink * _frz.dir * _frz.dividePos;
+				_frz.btmY -= shrink * _frz.dir;
+			} else {
+				// 負の帯長 (負のboostSpd等) は従来どおり追従させる
+				_frz.frzBarLength -= _movY * _frz.dir;
+				_frz.barY -= _movY * _frz.dividePos;
+				_frz.btmY -= _movY;
+			}
 
 			_frz.barStyle.height = wUnit(_frz.frzBarLength);
 			_frz.barStyle.top = wUnit(_frz.barY);
 			_frz.btmRootStyle.top = wUnit(_frz.btmY);
-		}
-
-		// キーを離したときの処理
-		if (!funcs.checkKeyUp(_j)) {
-			_frz.keyUpFrame++;
-			funcs.judgeKeyUp(_j, _k, _frzName, _frz.cnt);
 		}
 	};
 
@@ -1517,7 +1624,9 @@ const mainInit = () => {
 		}
 
 		// フリーズアローが枠外に出たときの処理
-		objFuncs[_name].judgeNG(_j, _k, frzName, currentFrz.cnt);
+		if (!currentFrz.judgEndFlg) {
+			objFuncs[_name].judgeNG(_j, _k, frzName, currentFrz.cnt);
+		}
 	};
 
 	/**
@@ -1669,6 +1778,8 @@ const mainInit = () => {
 		for (let i = rings.length - 1; i >= 0; i--) {
 			const ring = rings[i];
 			ring.cnt--;
+			// 判定用のズレ (60fps換算、正: 到達前 / 負: 到達後)
+			const ringDifFrame = toBaseFrame(ring.cnt);
 
 			// リング本体の大きさ (cnt === 0 でガイドと一致)
 			// 進行度は全体速度(ストップ・逆走含む)に従って増減し、Motionは表示にのみ適用
@@ -1682,8 +1793,8 @@ const mainInit = () => {
 			}
 
 			// 判定範囲外は、ポインタ位置に関係なくミスにする
-			if (ring.cnt < -g_judgObj.arrowJ[g_judgPosObj.shobon]) {
-				judgeUwan(ring.cnt, -1);
+			if (ring.cnt < -judgFrame(g_judgObj.arrowJ[g_judgPosObj.shobon])) {
+				judgeUwan(ringDifFrame, -1);
 				removeRing(i, `Uwan`);
 				continue;
 			}
@@ -1693,8 +1804,8 @@ const mainInit = () => {
 
 			if (hit) {
 				// 判定の選択には正の遅れ、フックには符号付きのカウントを渡す
-				const [resultFunc, resultJdg] = checkJudgment(-ring.cnt);
-				resultFunc(ring.cnt, -1);
+				const [resultFunc, resultJdg] = checkJudgment(Math.abs(ringDifFrame));
+				resultFunc(ringDifFrame, -1);
 				playRingSound(ring.sound);
 				removeRing(i, resultJdg);
 			}
@@ -1738,6 +1849,21 @@ const mainInit = () => {
 		g_gameOverFlg = true;
 		g_finishFlg = false;
 		resultInit();
+	};
+
+	const scheduleTimeline = _delay => {
+		const deadline = performance.now() + _delay;
+		g_timeoutEvtId = g_timerHandler.setTimeout(() => {
+			// 入力が溜まっている場合や処理落ち時は、枠外判定の前に入力を処理する機会を作る
+			const inputPending = navigator.scheduling?.isInputPending?.();
+			const behind = g_getFramePosition() - g_scoreObj.frameNum >= judgFrame(0);
+			if (g_stateObj.autoAll === C_FLG_OFF &&
+				(inputPending || behind || performance.now() - deadline >= 500 / C_JUDG_BASE_FPS)) {
+				g_timeoutEvtId = g_timerHandler.setTimeout(flowTimeline, 0);
+			} else {
+				flowTimeline();
+			}
+		}, _delay);
 	};
 
 	/**
@@ -1961,16 +2087,13 @@ const mainInit = () => {
 			if (g_audio instanceof AudioPlayer && g_audioClockSync && musicStartCtxTime !== undefined) {
 				buffTime = (g_audio.contextTime - musicStartCtxTime) * 1000
 					- (currentFrame - musicStartFrame) * 1000 / g_fps;
-			} else if (g_audio instanceof AudioPlayer || currentFrame >= musicStartFrame) {
+			} else {
 				buffTime = thisTime - musicStartTime - (currentFrame - musicStartFrame) * 1000 / g_fps;
 			}
 
 			g_scoreObj.frameNum++;
 			g_scoreObj.baseFrame++;
-			g_timeoutEvtId = g_timerHandler.setTimeout(
-				flowTimeline,
-				Math.min(Math.max(1000 / g_fps - buffTime, 0), g_maxFrameWait)
-			);
+			scheduleTimeline(Math.min(Math.max(1000 / g_fps - buffTime, 0), g_maxFrameWait));
 		}
 	};
 
@@ -2136,6 +2259,16 @@ const mainInit = () => {
 		manualPauseFlg = _manual;
 		pausedElapsedTime = null;
 		pausedStartAdjustment = null;
+		// 一時停止中の時間をフリーズアロー(NG判定)の離上時間に含めないよう、
+		// 現時点までの経過を累計へ反映して計測を一旦止める
+		const pauseTime = performance.now();
+		g_laneReleaseTimes.forEach((release, lane) => {
+			// フリーズアロー終点を過ぎた離上時間を、ポーズ確定時に加算しない
+			const holdingFrz = getHoldingFrz(lane);
+			release.elapsed = getLaneReleasedTime(lane,
+				holdingFrz !== undefined ? getFrzReleaseLimitTime(holdingFrz, pauseTime) : pauseTime);
+			release.start = null;
+		});
 		showPauseUI();
 
 		if (g_audio instanceof AudioPlayer) {
@@ -2221,7 +2354,9 @@ const mainInit = () => {
 				}
 			}
 			// バックグラウンド経過時間をフレーム計算から除外する
-			musicStartTime = performance.now() - (g_scoreObj.frameNum - musicStartFrame) * 1000 / g_fps;
+			inputStartTime = performance.now();
+			const nextFrameTime = inputStartTime + 1000 / g_fps;
+			musicStartTime = nextFrameTime - (g_scoreObj.frameNum - musicStartFrame) * 1000 / g_fps;
 
 			divRoot.classList.remove(`gamePaused`);
 			isPaused = false;
@@ -2229,7 +2364,8 @@ const mainInit = () => {
 			pausedElapsedTime = null;
 			pausedStartAdjustment = null;
 			g_pseudoFullscreen.updateControls();
-			g_timeoutEvtId = g_timerHandler.setTimeout(flowTimeline, 1000 / g_fps);
+			g_laneReleaseTimes.forEach((_, lane) => updateLaneRelease(lane, inputStartTime));
+			scheduleTimeline(Math.max(0, nextFrameTime - performance.now()));
 
 			if (g_workObj.frzReturnPausedFlg) {
 				startFrzReturn();
@@ -2258,6 +2394,12 @@ const mainInit = () => {
 	g_audio.currentTime = firstFrame / g_fps * g_headerObj.playbackRate;
 	g_audio.playbackRate = g_headerObj.playbackRate;
 
+	const firstFrameTime = performance.now() + 1000 / g_fps;
+	// HTMLAudioの先行表示と実時間判定を、最初のフレームの処理予定時刻に揃える
+	if (!(g_audio instanceof AudioPlayer)) {
+		musicStartTime = firstFrameTime + (musicStartFrame - firstFrame) * 1000 / g_fps;
+	}
+
 	// WebAudioAPIが使用できる場合は小数フレーム分だけ音源位置を調整
 	if (g_audio instanceof AudioPlayer) {
 		const musicStartAdjustment = (g_headerObj.blankFrame - g_stateObj.decimalAdjustment + 1) / g_fps;
@@ -2270,10 +2412,27 @@ const mainInit = () => {
 			+ (g_audioLatencyCompensation ? g_audio.outputLatency : 0);
 	}
 
+	// 入力時刻から譜面フレーム位置(小数)を求める
+	// - WebAudio使用時は音源クロック、それ以外はperformance.now()を基準にする
+	// - _eventTime (performance.now基準) を渡すと、イベント発生時点の位置を返す
+	g_getFramePosition = _eventTime => {
+		const now = performance.now();
+		const eventTime = Number.isFinite(_eventTime) && _eventTime > 0 ? Math.min(_eventTime, now) : now;
+		if (g_audio instanceof AudioPlayer && g_audioClockSync && musicStartCtxTime !== undefined) {
+			// contextTimeは秒単位のため、フレームへはg_fpsを掛けるだけでよい
+			return musicStartFrame + (g_audio.contextTime - musicStartCtxTime) * g_fps
+				- (now - eventTime) * g_fps / 1000;
+		}
+		if (musicStartTime !== undefined) {
+			return musicStartFrame + (eventTime - musicStartTime) * g_fps / 1000;
+		}
+		return g_scoreObj.frameNum - (now - eventTime) * g_fps / 1000;
+	};
+
 	if (document.hidden) {
 		pauseTimeline();
 	} else {
-		g_timeoutEvtId = g_timerHandler.setTimeout(flowTimeline, 1000 / g_fps);
+		scheduleTimeline(Math.max(0, firstFrameTime - performance.now()));
 	}
 };
 
@@ -2286,6 +2445,14 @@ let g_ringTouchCleanup = null;
 
 /** タッチ判定中のレーン */
 const g_touchLanes = new Set();
+
+/** レーンごとの累計離上時間 (ms) と、現在の離上開始時刻 */
+let g_laneReleaseTimes = [];
+
+const getLaneReleasedTime = (_lane, _time) => {
+	const { elapsed, start } = g_laneReleaseTimes[_lane];
+	return elapsed + (start === null ? 0 : Math.max(0, _time - start));
+};
 
 /** タッチ判定用のポインタ状態 */
 const g_laneTouchPointers = new Map();
@@ -2479,7 +2646,7 @@ const bindRingPointer = _root => {
  * @param {HTMLDivElement} _root
  * @returns {Function} 解除関数
  */
-const bindLaneTouch = _root => {
+const bindLaneTouch = (_root, _updateLaneRelease) => {
 
 	/**
 	 * タップ位置に最も近いレーンを取得
@@ -2545,10 +2712,11 @@ const bindLaneTouch = _root => {
 		evt.preventDefault();
 		g_laneTouchPointers.set(evt.pointerId, lane);
 		g_touchLanes.add(lane);
+		_updateLaneRelease(lane, evt.timeStamp);
 
 		if (!g_judgObj.lockFlgs[lane]) {
 			g_judgObj.lockFlgs[lane] = true;
-			judgeArrow(lane);
+			judgeArrow(lane, evt.timeStamp);
 			g_judgObj.lockFlgs[lane] = false;
 		}
 	};
@@ -2560,6 +2728,7 @@ const bindLaneTouch = _root => {
 		g_laneTouchPointers.delete(evt.pointerId);
 		if (!Array.from(g_laneTouchPointers.values()).includes(lane)) {
 			g_touchLanes.delete(lane);
+			_updateLaneRelease(lane, evt.timeStamp);
 			hideStepDiv(lane);
 		}
 	};
@@ -3207,6 +3376,9 @@ const changeHitFrz = (_j, _k, _name, _difFrame = 0) => {
 	currentFrz.btmY -= delFrzLength + delFrzMotionLength + hitPos;
 	currentFrz.y += delFrzLength;
 	currentFrz.isMoving = false;
+	if (_name === `frz` && g_stateObj.autoAll === C_FLG_OFF) {
+		currentFrz.releaseTimeAtHit = getLaneReleasedTime(_j, performance.now());
+	}
 	movArrowY.get(currentFrz.movLockFlg)(frzName, currentFrz.y);
 
 	/**
@@ -3281,10 +3453,73 @@ const keyIsDown = _keyCode => g_inputKeyBuffer[_keyCode];
 const keyIsShift = () => keyIsDown(g_kCdNameObj.shiftLKey) || keyIsDown(g_kCdNameObj.shiftRKey);
 
 /**
+ * 入力時点の判定ズレを取得
+ * - 正: 到達前 (Fast)、負: 到達後 (Slow)、単位は60fps換算フレーム
+ * @param {object} _attr 矢印・フリーズアローの属性情報
+ * @param {number} [_eventTime] 入力イベントの発生時刻 (performance.now基準)
+ * @returns {number}
+ */
+const getJudgeDifFrame = (_attr, _eventTime) => {
+	if (_attr === undefined) {
+		return Infinity;
+	}
+	if (_attr.targetFrame === undefined) {
+		return toBaseFrame(_attr.cnt);
+	}
+	return (_attr.targetFrame - g_getFramePosition(_eventTime)) * C_JUDG_BASE_FPS / g_fps;
+};
+
+/**
  * 矢印・フリーズアロー判定
  * @param {number} _j 対象矢印・フリーズアロー
+ * @param {number} [_eventTime] 入力イベントの発生時刻 (performance.now基準)
  */
-const judgeArrow = _j => {
+const judgeArrow = (_j, _eventTime) => {
+
+	// 判定範囲を過ぎた先頭ノーツは、入力時点の時刻で枠外判定してから次を判定する
+	// - フレーム更新前に届いた入力で、期限切れのノーツが次のノーツの判定を塞ぐのを防ぐ
+	const isManualPlay = g_stateObj.autoAll === C_FLG_OFF;
+	while (isManualPlay) {
+		const expiredNo = g_workObj.judgArrowCnt[_j];
+		const expiredName = `arrow${_j}_${expiredNo}`;
+		const expiredArrow = g_attrObj[expiredName];
+		if (expiredArrow === undefined || document.getElementById(expiredName) === null) {
+			break;
+		}
+		const difFrame = getJudgeDifFrame(expiredArrow, _eventTime);
+		if (difFrame >= -(g_judgObj.arrowJ[g_judgPosObj.shobon] + C_JUDG_RANGE_OFFSET)) {
+			break;
+		}
+		judgeUwan(difFrame, _j);
+		delete g_transforms[expiredName];
+		document.getElementById(expiredName).remove();
+		delete g_attrObj[expiredName];
+		g_workObj.judgArrowCnt[_j]++;
+	}
+	while (isManualPlay) {
+		const expiredNo = g_workObj.judgFrzCnt[_j];
+		const expiredName = `frz${_j}_${expiredNo}`;
+		const expiredFrz = g_attrObj[expiredName];
+		if (expiredFrz === undefined || !expiredFrz.isMoving || expiredFrz.judgEndFlg ||
+			g_workObj.judgFrzHitCnt[_j] > expiredNo ||
+			document.getElementById(expiredName) === null) {
+			break;
+		}
+		const difFrame = getJudgeDifFrame(expiredFrz, _eventTime);
+		if (difFrame >= -(g_judgObj.frzJ[g_judgPosObj.iknai] + C_JUDG_RANGE_OFFSET)) {
+			break;
+		}
+		judgeIknai(difFrame, _j);
+		expiredFrz.judgEndFlg = true;
+		changeFailedFrz(_j, expiredNo);
+		if (g_headerObj.frzStartjdgUse) {
+			judgeUwan(difFrame, _j);
+		}
+		delete g_transforms[expiredName];
+		document.getElementById(expiredName).remove();
+		delete g_attrObj[expiredName];
+		g_workObj.judgFrzCnt[_j]++;
+	}
 
 	const currentNo = g_workObj.judgArrowCnt[_j];
 	const arrowName = `arrow${_j}_${currentNo}`;
@@ -3294,7 +3529,7 @@ const judgeArrow = _j => {
 	const fcurrentNo = g_workObj.judgFrzCnt[_j];
 	const frzName = `frz${_j}_${fcurrentNo}`;
 	const currentFrz = g_attrObj[frzName];
-	const existJudgFrz = document.getElementById(frzName) !== null;
+	const existJudgFrz = document.getElementById(frzName) !== null && !currentFrz?.judgEndFlg;
 
 	const judgeTargetArrow = _difFrame => {
 		const _difCnt = Math.abs(_difFrame);
@@ -3310,15 +3545,15 @@ const judgeArrow = _j => {
 		};
 
 		if (g_stateObj.excessive === C_FLG_ON &&
-			_difFrame <= g_judgObj.arrowJ[g_judgPosObj.uwan] &&
-			_difFrame > g_judgObj.arrowJ[g_judgPosObj.shobon]) {
+			_difFrame <= g_judgObj.arrowJ[g_judgPosObj.uwan] + C_JUDG_RANGE_OFFSET &&
+			_difFrame > g_judgObj.arrowJ[g_judgPosObj.shobon] + C_JUDG_RANGE_OFFSET) {
 			// 空押し判定（有効かつ早押し時のみ）
 			displayDiff(_difFrame);
 			stepHitTargetArrow(`Excessive`);
 			safeExecuteCustomHooks(`g_customJsObj.judg_excessive`, g_customJsObj.judg_excessive, _difFrame, _j);
 			return true;
 
-		} else if (_difCnt <= g_judgObj.arrowJ[g_judgPosObj.shobon]) {
+		} else if (_difCnt <= g_judgObj.arrowJ[g_judgPosObj.shobon] + C_JUDG_RANGE_OFFSET) {
 			// 通常判定
 			const [resultFunc, resultJdg] = checkJudgment(_difCnt);
 			resultFunc(_difFrame, _j);
@@ -3333,7 +3568,7 @@ const judgeArrow = _j => {
 
 	const judgeTargetFrzArrow = _difFrame => {
 		const _difCnt = Math.abs(_difFrame);
-		if (_difCnt <= g_judgObj.frzJ[g_judgPosObj.iknai] && !currentFrz.judgEndFlg
+		if (_difCnt <= g_judgObj.frzJ[g_judgPosObj.iknai] + C_JUDG_RANGE_OFFSET && !currentFrz.judgEndFlg
 			&& g_workObj.judgFrzHitCnt[_j] <= fcurrentNo) {
 
 			if (g_headerObj.frzStartjdgUse) {
@@ -3344,7 +3579,7 @@ const judgeArrow = _j => {
 				displayDiff(_difFrame, `F`);
 			}
 
-			if (_difCnt <= g_judgObj.frzJ[g_judgPosObj.sfsf]) {
+			if (_difCnt <= g_judgObj.frzJ[g_judgPosObj.sfsf] + C_JUDG_RANGE_OFFSET) {
 				changeHitFrz(_j, fcurrentNo, `frz`, _difFrame);
 			} else {
 				changeFailedFrz(_j, fcurrentNo);
@@ -3360,8 +3595,10 @@ const judgeArrow = _j => {
 	};
 
 	let judgeFlg = false;
-	const difFrame = (existJudgArrow ? currentArrow.cnt : Infinity);
-	const frzDifFrame = (existJudgFrz ? currentFrz.cnt : Infinity);
+	const difFrame = (existJudgArrow ? getJudgeDifFrame(currentArrow, _eventTime) : Infinity);
+	const frzDifFrame = (existJudgFrz
+		? (currentFrz.isMoving ? getJudgeDifFrame(currentFrz, _eventTime) : toBaseFrame(currentFrz.cnt))
+		: Infinity);
 	if (difFrame < frzDifFrame) {
 		judgeFlg = judgeTargetArrow(difFrame);
 	} else if (difFrame > frzDifFrame) {
@@ -3376,32 +3613,34 @@ const judgeArrow = _j => {
  * タイミングズレを表示
  * @param {number} _difFrame 
  * @param {string} _fjdg フリーズアロー判定有無 (フリーズアローのときは"F"が入る)
- * @param {number} _justFrames Fast/Slowの表示条件フレーム数
+ * @param {number} _justFrames Fast/Slowの表示条件フレーム数 (60fps基準)
  */
 const displayDiff = (_difFrame, _fjdg = ``, _justFrames = g_headerObj.justFrames) => {
 	g_workObj.diffList.push(_difFrame);
 
 	const difCnt = Math.abs(_difFrame);
+	const difMs = Math.round(difCnt * 1000 / C_JUDG_BASE_FPS);
+	const justFrames = _justFrames > 0 ? _justFrames + C_JUDG_RANGE_OFFSET : 0;
 	const diffJ = document.getElementById(`diff${_fjdg}J`);
 
 	let text = ``;
 	let activeClass = ``;
 
 	// 1. 各条件の処理
-	if (_difFrame > g_judgObj.arrowJ[g_judgPosObj.shobon]) {
+	if (_difFrame > g_judgObj.arrowJ[g_judgPosObj.shobon] + C_JUDG_RANGE_OFFSET) {
 		text = `Excessive`;
 		activeClass = g_cssObj.common_Excessive;
 		g_resultObj.excessive++;
 		lifeDamage(true);
 
-	} else if (_difFrame > _justFrames) {
-		text = `Fast ${difCnt} Frames`;
+	} else if (_difFrame > justFrames) {
+		text = `Fast ${difMs} ms`;
 		activeClass = g_cssObj.common_diffFast;
 		g_resultObj.fast++;
 		quickRetry(`Fast/Slow`);
 
-	} else if (_difFrame < _justFrames * -1) {
-		text = `Slow ${difCnt} Frames`;
+	} else if (_difFrame < justFrames * -1) {
+		text = `Slow ${difMs} ms`;
 		activeClass = g_cssObj.common_diffSlow;
 		g_resultObj.slow++;
 		quickRetry(`Fast/Slow`);
@@ -3628,7 +3867,7 @@ const judgeIknai = (_difFrame, _j) => {
 const jdgList = [`ii`, `shakin`, `matari`, `shobon`].map(jdg => toCapitalize(jdg));
 const jdgFuncList = [judgeIi, judgeShakin, judgeMatari, judgeShobon];
 const checkJudgment = (_difCnt) => {
-	const idx = g_judgObj.arrowJ.findIndex(jdgCnt => _difCnt <= jdgCnt);
+	const idx = g_judgObj.arrowJ.findIndex(jdgCnt => _difCnt <= jdgCnt + C_JUDG_RANGE_OFFSET);
 	return [jdgFuncList[idx], jdgList[idx]];
 };
 

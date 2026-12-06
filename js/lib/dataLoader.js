@@ -1820,6 +1820,10 @@ const pushArrows = (_dataObj, _speedOnFrame, _firstArrivalFrame) => {
 					return Math.sign(this.boostSpd);
 				}
 			};
+			if (_frzFlg) {
+				// フリーズアロー終点までの譜面フレーム数 (終点到達判定に使用)
+				arrowAttrs.holdFrames = Math.max(0, _data[_k + 1] - _data[_k]);
+			}
 			if (g_workObj[`mk${_header}Arrow`][_startPoint] === undefined) {
 				g_workObj[`mk${_header}Arrow`][_startPoint] = [arrowAttrs];
 			} else {
