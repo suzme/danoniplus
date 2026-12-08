@@ -1166,13 +1166,16 @@ const mainInit = () => {
 	const makeBaseAttr = (_attrs, _j) => {
 		const dividePos = g_workObj.dividePos[_j] % 2;
 		const stepY = C_STEP_Y + g_posObj.reverseStepY * dividePos;
-		const firstPosY = stepY + (_attrs.initY * _attrs.boostSpd * g_workObj.userSpeedRate +
+		// 到達フレームの小数部だけ手前/奥にずらして等間隔を保つ
+		const frameOffset = _attrs.frameOffset ?? 0;
+		const firstPosY = stepY + ((_attrs.initY + frameOffset * (_attrs.arrivalSpeed ?? 0)) *
+			_attrs.boostSpd * g_workObj.userSpeedRate +
 			_attrs.initBoostY * _attrs.boostDir) * g_workObj.scrollDir[_j];
 		return {
 			// 生存フレーム数
 			cnt: _attrs.arrivalFrame + 1,
 			// 判定基準となる到達フレーム (譜面フレーム)
-			targetFrame: g_scoreObj.frameNum + _attrs.arrivalFrame,
+			targetFrame: g_scoreObj.frameNum + _attrs.arrivalFrame + frameOffset,
 			// 生存フレーム数 (ストップ分除去、個別加速/Motionオプション用)
 			boostCnt: _attrs.motionFrame,
 			// 個別加速量
